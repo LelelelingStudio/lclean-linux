@@ -44,3 +44,13 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o lclean .
 ```
 
 单文件、静态链接，不依赖任何运行库，放到 `~/.local/bin` 就能用。
+
+
+## 更新 / 语言
+
+```bash
+lclean update --check     # 只看有没有新版本
+lclean update             # 下载并替换自己（没权限时提示用 sudo）
+lclean usewhat            # 打印帮助
+lclean usewhat --lang zh  # 中文帮助；默认跟 LANG 走，非中文环境一律英文
+```

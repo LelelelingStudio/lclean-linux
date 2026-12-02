@@ -8,19 +8,66 @@ package main
 //   3. 不动系统目录、不动用户自己写的文件，只碰白名单里的缓存路径。
 
 import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/user"
+	"runtime"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
+
+// 界面语言：zh / en。默认跟 LANG 走，命令行 --lang 可以强改。
+var lang = "en"
+
+func initLang(args []string) {
+	for i, a := range args {
+		if a == "--lang" && i+1 < len(args) {
+			if strings.HasPrefix(args[i+1], "zh") {
+				lang = "zh"
+			} else {
+				lang = "en"
+			}
+			return
+		}
+		if strings.HasPrefix(a, "--lang=") {
+			if strings.HasPrefix(strings.TrimPrefix(a, "--lang="), "zh") {
+				lang = "zh"
+			} else {
+				lang = "en"
+			}
+			return
+		}
+	}
+	for _, k := range []string{"LANG", "LC_MESSAGES", "LC_ALL"} {
+		if v := os.Getenv(k); v != "" {
+			if strings.HasPrefix(v, "zh") {
+				lang = "zh"
+			} else {
+				lang = "en"
+			}
+			return
+		}
+	}
+}
+
+// 双语小工具：中文在前，英文在后
+func m(zh, en string) string {
+	if lang == "zh" {
+		return zh
+	}
+	return en
+}
 
 // ---------- 数据模型 ----------
 
@@ -579,27 +626,231 @@ func restoreTrash(key string) error {
 	return nil
 }
 
+
+// ---------- 自更新 ----------
+
+const repoSlug = "LelelelingStudio/lclean-linux"
+
+/// releases/latest 会 302 到 .../tag/v1.2.3 —— 只读 Location，不碰 API，
+/// 这样不会被 GitHub 的未登录限流（API 403）卡住。
+func latestVersion() (string, error) {
+	cli := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	req, _ := http.NewRequest("GET", "https://github.com/"+repoSlug+"/releases/latest", nil)
+	req.Header.Set("User-Agent", "lclean/"+version)
+	resp, err := cli.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	i := strings.LastIndex(loc, "/tag/")
+	if i < 0 {
+		return "", fmt.Errorf("no tag in redirect")
+	}
+	return strings.TrimPrefix(loc[i+5:], "v"), nil
+}
+
+func httpGet(url string) ([]byte, error) {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "lclean/"+version)
+	cli := &http.Client{Timeout: 45 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func verParts(v string) []int {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	out := []int{}
+	for _, p := range strings.Split(v, ".") {
+		n := 0
+		for _, c := range p {
+			if c < '0' || c > '9' {
+				break
+			}
+			n = n*10 + int(c-'0')
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func isNewer(a, b string) bool {
+	x, y := verParts(a), verParts(b)
+	for i := 0; i < 3; i++ {
+		var p, q int
+		if i < len(x) {
+			p = x[i]
+		}
+		if i < len(y) {
+			q = y[i]
+		}
+		if p != q {
+			return p > q
+		}
+	}
+	return false
+}
+
+func assetArch() string {
+	switch runtime.GOARCH {
+	case "arm64":
+		return "arm64"
+	case "amd64":
+		return "amd64"
+	default:
+		return runtime.GOARCH
+	}
+}
+
+type releaseAsset struct {
+	Name string `json:"name"`
+	URL  string `json:"browser_download_url"`
+}
+
+func runUpdate(checkOnly bool) error {
+	latest, err := latestVersion()
+	if err != nil {
+		return fmt.Errorf(m("连不上更新服务器：", "cannot reach the update server: ") + err.Error())
+	}
+	if latest == "" {
+		return fmt.Errorf(m("更新服务没给版本号", "the update service did not return a version"))
+	}
+	if !isNewer(latest, version) {
+		fmt.Println(m("已经是最新版本 "+version, "Already up to date: "+version))
+		return nil
+	}
+	if checkOnly {
+		fmt.Println(m("有新版本 "+latest+"（当前 "+version+"）", "New version available: "+latest+" (current "+version+")"))
+		fmt.Println(m("运行 lclean update 安装", "Run lclean update to install it"))
+		return nil
+	}
+
+	want := "lclean-linux-" + assetArch()
+	base := "https://github.com/" + repoSlug + "/releases/latest/download/"
+	fmt.Println(m("正在下载 "+latest+" …", "Downloading "+latest+" …"))
+	body, err := httpGet(base + want)
+	if err != nil {
+		return fmt.Errorf(m("下载失败：", "download failed: ") + err.Error())
+	}
+	if sums, err := httpGet(base + "SHA256SUMS"); err == nil {
+		sum := sha256.Sum256(body)
+		got := hex.EncodeToString(sum[:])
+		ok := false
+		sc := bufio.NewScanner(strings.NewReader(string(sums)))
+		for sc.Scan() {
+			f := strings.Fields(sc.Text())
+			if len(f) >= 2 && strings.HasSuffix(f[1], want) && strings.EqualFold(f[0], got) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return fmt.Errorf(m("校验失败，包可能不完整，没有安装", "checksum mismatch — the download looks broken, nothing installed"))
+		}
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if resolved, err := filepath.EvalSymlinks(self); err == nil {
+		self = resolved
+	}
+	tmp := self + ".new"
+	if err := os.WriteFile(tmp, body, 0o755); err != nil {
+		fmt.Println(m("没有权限写 "+filepath.Dir(self)+"，请用：sudo lclean update",
+			"no permission to write "+filepath.Dir(self)+" — run: sudo lclean update"))
+		return err
+	}
+	if err := os.Rename(tmp, self); err != nil {
+		os.Remove(tmp)
+		fmt.Println(m("替换失败，请用：sudo lclean update", "replace failed — run: sudo lclean update"))
+		return err
+	}
+	fmt.Println(m("已更新到 "+latest, "Updated to "+latest))
+	return nil
+}
+
 // ---------- 入口 ----------
 
+
 func usage() {
-	fmt.Print(`了了了清理 · Linux 命令行
+	if lang == "zh" {
+		fmt.Print(`了了了清理 · Linux 命令行 ` + version + `
 
 用法：
-  lclean                     扫描并列出可清理的空间
-  lclean scan [--json]       同上，--json 输出机器可读结果
+  lclean                      扫描并列出可清理的空间
+  lclean scan [--json] [--min-large MB]
+                              同上，--json 输出机器可读结果
   lclean clean [--yes] [--only 开发缓存,应用缓存]
-                             真正清理（默认是预览，必须 --yes 才执行）
-  lclean trash               看过废纸篓里有什么
-  lclean restore <序号|名字>  还原一项到原来的位置
-  lclean version             版本
+                              真正清理（默认是预览，必须 --yes 才执行）
+  lclean trash                看看废纸篓里有什么
+  lclean restore <序号|名字>   还原一项到原来的位置
+  lclean update [--check]     检查/安装新版本
+  lclean version              版本
+  lclean usewhat [--lang zh|en]
+                              打印这份说明
 
 口径：
   只动白名单里的缓存目录；所有删除都进废纸篓，可以还原。
   需要 root 的（apt、journal、docker）只报告不动手。
 `)
+		return
+	}
+	fmt.Print(`Lelele Cleaner · Linux command line ` + version + `
+
+Usage:
+  lclean                      scan and list what can be cleaned
+  lclean scan [--json] [--min-large MB]
+                              same as above; --json gives machine-readable output
+  lclean clean [--yes] [--only dev-cache,app-cache]
+                              actually clean (preview by default, needs --yes to run)
+  lclean trash                show what is in the trash
+  lclean restore <index|name> restore one item to where it came from
+  lclean update [--check]     check for / install a new version
+  lclean version              print version
+  lclean usewhat [--lang zh|en]
+                              print this help
+
+Rules:
+  Only whitelisted cache directories are touched; everything deleted goes to
+  the trash and can be restored. Things that need root (apt, journal, docker)
+  are reported but never touched.
+`)
 }
 
 func main() {
+	initLang(os.Args)
+	// --lang 是我们的开关，不留给 flag 包（否则子命令会报 unknown flag）
+	args := make([]string, 0, len(os.Args))
+	for i := 0; i < len(os.Args); i++ {
+		a := os.Args[i]
+		if a == "--lang" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--lang=") {
+			continue
+		}
+		args = append(args, a)
+	}
+	os.Args = args
 	if len(os.Args) == 1 {
 		printReport(scan(1024*1024*1024), os.Stdout)
 		return
@@ -660,6 +911,18 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("已还原。")
+
+	case "usewhat":
+		usage()
+
+	case "update":
+		fs := flag.NewFlagSet("update", flag.ExitOnError)
+		check := fs.Bool("check", false, m("只检查不安装", "only check, do not install"))
+		fs.Parse(os.Args[2:])
+		if err := runUpdate(*check); err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
 
 	case "version", "-v", "--version":
 		fmt.Println("lclean " + version)
